@@ -1,0 +1,347 @@
+// Sign-language letter recognition (ASL A-Y), fully on-device.
+// camera frame -> hand_detection (21 landmarks) -> TFLite classifier -> letter -> text
+//
+// DEBUG VERSION: shows the prediction of 6 input configurations at the same time
+// (3 input modes x mirror on/off). Tap the chip that gives the right letter to use it.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_litert/flutter_litert.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'package:hand_detection/hand_detection.dart';
+
+const double kThreshold = 0.80; // minimum confidence
+const int kHoldMs = 1000; // hold a letter this long to add it to the text
+
+/// input mode: 0 = raw, 1 = wrist-relative, 2 = wrist-relative + scaled
+class Cfg {
+  final int mode;
+  final bool mirror;
+  const Cfg(this.mode, this.mirror);
+  String get label => 'mode$mode${mirror ? ' mirror' : ''}';
+}
+
+const List<Cfg> kCfgs = [
+  Cfg(2, true),
+  Cfg(2, false),
+  Cfg(1, true),
+  Cfg(1, false),
+  Cfg(0, true),
+  Cfg(0, false),
+];
+
+late List<CameraDescription> _cameras;
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  _cameras = await availableCameras();
+  runApp(const MaterialApp(debugShowCheckedModeBanner: false, home: SignPage()));
+}
+
+class LetterClassifier {
+  late Interpreter _interp;
+  late List<String> labels;
+  late List<int> _inShape;
+  late int _nClasses;
+
+  static Future<LetterClassifier> load() async {
+    final c = LetterClassifier();
+    try {
+      c._interp = await Interpreter.fromAsset('assets/asl_letters.tflite');
+    } catch (_) {
+      c._interp = await Interpreter.fromAsset('asl_letters.tflite');
+    }
+    final raw = jsonDecode(await rootBundle.loadString('assets/labels.json')) as List;
+    c.labels = raw.map((e) => e.toString()).toList();
+    c._inShape = c._interp.getInputTensor(0).shape;
+    c._nClasses = c._interp.getOutputTensor(0).shape.last;
+    return c;
+  }
+
+  /// raw: 21 landmarks [x,y,z], x/y/z divided by image size.
+  static List<double> features(
+      List<List<double>> raw, int mode, bool mirror, bool zeroZ) {
+    final p = [
+      for (final q in raw) [mirror ? 1.0 - q[0] : q[0], q[1], zeroZ ? 0.0 : q[2]]
+    ];
+    if (mode >= 1) {
+      final w = List<double>.from(p[0]);
+      for (final q in p) {
+        for (var i = 0; i < 3; i++) {
+          q[i] -= w[i];
+        }
+      }
+    }
+    if (mode == 2) {
+      var m = 0.0;
+      for (final q in p) {
+        for (final v in q) {
+          if (v.abs() > m) m = v.abs();
+        }
+      }
+      m += 1e-6;
+      for (final q in p) {
+        for (var i = 0; i < 3; i++) {
+          q[i] /= m;
+        }
+      }
+    }
+    return [for (final q in p) ...q];
+  }
+
+  (String, double) predict(List<double> flat) {
+    final Object input = _inShape.length == 3
+        ? [
+            [for (var i = 0; i < 21; i++) flat.sublist(i * 3, i * 3 + 3)]
+          ]
+        : [flat];
+    final output = [List<double>.filled(_nClasses, 0.0)];
+    _interp.run(input, output);
+    final probs = output[0];
+    var best = 0;
+    for (var i = 1; i < probs.length; i++) {
+      if (probs[i] > probs[best]) best = i;
+    }
+    return (labels[best], probs[best]);
+  }
+}
+
+class SignPage extends StatefulWidget {
+  const SignPage({super.key});
+  @override
+  State<SignPage> createState() => _SignPageState();
+}
+
+class _SignPageState extends State<SignPage> {
+  CameraController? _cam;
+  HandDetector? _detector;
+  LetterClassifier? _clf;
+  final FlutterTts _tts = FlutterTts();
+  final FrameThrottle _throttle = FrameThrottle();
+
+  String _status = 'Loading...';
+  String _letter = '-';
+  double _conf = 0;
+  String _text = '';
+  int _active = 0; // index in kCfgs
+  bool _zeroZ = false; // ignore depth values
+  List<String> _res = List.filled(kCfgs.length, '-');
+
+  final List<String?> _recent = [];
+  String? _holdLabel;
+  int _holdSince = 0;
+  bool _committed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _init();
+  }
+
+  Future<void> _init() async {
+    try {
+      _clf = await LetterClassifier.load();
+      setState(() => _status = 'Classifier loaded, loading hand detector...');
+      _detector = await HandDetector.create();
+      final desc = _cameras.firstWhere(
+        (c) => c.lensDirection == CameraLensDirection.front,
+        orElse: () => _cameras.first,
+      );
+      final cam = CameraController(
+        desc,
+        ResolutionPreset.medium,
+        enableAudio: false,
+        imageFormatGroup:
+            Platform.isIOS ? ImageFormatGroup.bgra8888 : ImageFormatGroup.yuv420,
+      );
+      await cam.initialize();
+      _cam = cam;
+      await cam.startImageStream(_onFrame);
+      if (!mounted) return;
+      setState(() => _status = 'Show a hand sign');
+    } catch (e) {
+      if (mounted) setState(() => _status = 'Error: $e');
+    }
+  }
+
+  void _onFrame(CameraImage image) {
+    _throttle.run(() async {
+      final cam = _cam, det = _detector, clf = _clf;
+      if (cam == null || det == null || clf == null) return;
+      try {
+        final rotation = rotationForFrame(
+          width: image.width,
+          height: image.height,
+          sensorOrientation: cam.description.sensorOrientation,
+          isFrontCamera: cam.description.lensDirection == CameraLensDirection.front,
+          deviceOrientation: cam.value.deviceOrientation,
+        );
+        final size = detectionSize(
+          width: image.width,
+          height: image.height,
+          rotation: rotation,
+          maxDim: 640,
+        );
+        final hands = await det.detectFromCameraImage(
+          image,
+          rotation: rotation,
+          maxDim: 640,
+        );
+
+        final now = DateTime.now().millisecondsSinceEpoch;
+        String? label;
+        double conf = 0;
+        final res = List<String>.filled(kCfgs.length, '-');
+        final hasHand = hands.isNotEmpty && hands.first.hasLandmarks;
+        if (hasHand) {
+          final w = size.width.toDouble(), h = size.height.toDouble();
+          final raw = [
+            for (final l in hands.first.landmarks) [l.x / w, l.y / h, l.z / w]
+          ];
+          if (raw.length == 21) {
+            for (var i = 0; i < kCfgs.length; i++) {
+              final (lab, c) = clf.predict(LetterClassifier.features(
+                  raw, kCfgs[i].mode, kCfgs[i].mirror, _zeroZ));
+              res[i] = '$lab ${(c * 100).round()}%';
+              if (i == _active) {
+                conf = c;
+                if (c >= kThreshold) label = lab;
+              }
+            }
+          }
+          _vote(label, now);
+        } else {
+          _recent.clear();
+          _holdLabel = null;
+          _committed = false;
+        }
+        if (mounted) {
+          setState(() {
+            _res = res;
+            _letter = !hasHand ? '-' : (label ?? '?');
+            _conf = conf;
+            _status = !hasHand ? 'Show your hand' : 'Hold the sign steady';
+          });
+        }
+      } catch (e) {
+        if (mounted) setState(() => _status = 'Error: $e');
+      }
+    });
+  }
+
+  void _vote(String? label, int now) {
+    _recent.add(label);
+    if (_recent.length > 5) _recent.removeAt(0);
+    final counts = <String?, int>{};
+    for (final l in _recent) {
+      counts[l] = (counts[l] ?? 0) + 1;
+    }
+    final stable = counts.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
+    if (stable == null) {
+      _holdLabel = null;
+      _committed = false;
+      return;
+    }
+    if (stable != _holdLabel) {
+      _holdLabel = stable;
+      _holdSince = now;
+      _committed = false;
+    } else if (!_committed && now - _holdSince >= kHoldMs) {
+      _text += stable;
+      _committed = true;
+    }
+  }
+
+  @override
+  void dispose() {
+    _cam?.stopImageStream();
+    _cam?.dispose();
+    _detector?.dispose();
+    _tts.stop();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cam = _cam;
+    final ready = cam != null && cam.value.isInitialized;
+    return Scaffold(
+      appBar: AppBar(title: const Text('ASL Letters (debug)')),
+      body: Column(children: [
+        Expanded(
+          child: !ready
+              ? Center(
+                  child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text(_status, textAlign: TextAlign.center)))
+              : Stack(alignment: Alignment.topCenter, children: [
+                  Center(child: CameraPreview(cam)),
+                  Container(
+                    margin: const EdgeInsets.all(8),
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                    decoration: BoxDecoration(
+                        color: Colors.black54, borderRadius: BorderRadius.circular(12)),
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      Text(_letter,
+                          style: const TextStyle(
+                              color: Colors.greenAccent,
+                              fontSize: 48,
+                              fontWeight: FontWeight.bold)),
+                      Text(
+                          '${(_conf * 100).toStringAsFixed(0)}%  |  ${kCfgs[_active].label}  |  $_status',
+                          style: const TextStyle(color: Colors.white, fontSize: 12)),
+                    ]),
+                  ),
+                ]),
+        ),
+        // all configurations side by side: tap the one that shows the right letter
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          child: Wrap(spacing: 6, runSpacing: 0, children: [
+            for (var i = 0; i < kCfgs.length; i++)
+              ChoiceChip(
+                label: Text('${kCfgs[i].label}: ${_res[i]}',
+                    style: const TextStyle(fontSize: 11)),
+                selected: _active == i,
+                onSelected: (_) => setState(() => _active = i),
+              ),
+            FilterChip(
+              label: Text('ignore depth (z): ${_zeroZ ? "ON" : "off"}',
+                  style: const TextStyle(fontSize: 11)),
+              selected: _zeroZ,
+              onSelected: (v) => setState(() => _zeroZ = v),
+            ),
+          ]),
+        ),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(8),
+          color: Colors.grey.shade200,
+          child: Text(_text.isEmpty ? 'Your text appears here' : _text,
+              style: const TextStyle(fontSize: 24)),
+        ),
+        Padding(
+          padding: const EdgeInsets.all(4),
+          child: Wrap(spacing: 8, children: [
+            ElevatedButton(
+                onPressed: () => setState(() => _text += ' '), child: const Text('Space')),
+            ElevatedButton(
+                onPressed: () => setState(() {
+                      if (_text.isNotEmpty) _text = _text.substring(0, _text.length - 1);
+                    }),
+                child: const Text('Backspace')),
+            ElevatedButton(
+                onPressed: () => setState(() => _text = ''), child: const Text('Clear')),
+            ElevatedButton(
+                onPressed: () => _text.isNotEmpty ? _tts.speak(_text) : null,
+                child: const Text('Speak')),
+          ]),
+        ),
+      ]),
+    );
+  }
+}
