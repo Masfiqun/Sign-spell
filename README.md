@@ -15,7 +15,7 @@ SignSpell is a Flutter app that recognizes **American Sign Language (ASL) finger
 
 | Main screen | Letter detected | Typed text |
 |---|---|---|
-| ![Main screen](docs/screenshots/main.png) | ![Letter detected](docs/screenshots/detected.png) | ![Typed text](docs/screenshots/text.png) |
+| <img src="assets/screenshots/1.jpeg" width="180"> | <img src="assets/screenshots/2.jpeg" width="180"> | <img src="assets/screenshots/3.jpeg" width="180"> |
 
 <!-- Put your screenshots in docs/screenshots/ with the file names above. -->
 
